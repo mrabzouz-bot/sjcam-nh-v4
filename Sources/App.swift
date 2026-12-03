@@ -59,8 +59,8 @@ final class Model: ObservableObject {
     @Published var connected = false
     @Published var entered = false {
         didSet {
-            if entered { keepAlive.start(); startWatching(); syncActivity() }
-            else { keepAlive.stop(); stopWatching(); endActivity() }
+            if entered { beginSession(); startWatching(); syncActivity() }
+            else { endSession(); stopWatching(); endActivity() }
         }
     }
     @Published var recording = false {
@@ -72,6 +72,11 @@ final class Model: ObservableObject {
     @Published var selected = Set<String>()
     @Published var busy = false
     @Published var camState = ""
+    @Published var armed = false
+    @Published var log: [String] = []
+    @Published var continuous = UserDefaults.standard.bool(forKey: "continuous") {
+        didSet { UserDefaults.standard.set(continuous, forKey: "continuous") }
+    }
     @Published var shiftMs = UserDefaults.standard.integer(forKey: "shiftMs") {
         didSet { UserDefaults.standard.set(shiftMs, forKey: "shiftMs") }
     }
@@ -85,11 +90,72 @@ final class Model: ObservableObject {
     private var activity: Activity<RecordAttributes>?
 
     init() {
+        purgeOldSounds()
+        NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] n in
+            let raw = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            guard raw == AVAudioSession.InterruptionType.ended.rawValue else { return }
+            Task { @MainActor in
+                guard let m = self, m.entered, !m.recorder.isRecording else { return }
+                if m.continuous { m.armMic() } else { m.keepAlive.start() }   // relance après un appel, Siri, etc.
+            }
+        }
         NotificationCenter.default.addObserver(forName: .startRecord, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in if let m = self, !m.recording { await m.toggleRecord() } }
         }
         NotificationCenter.default.addObserver(forName: .stopRecord, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in if let m = self, m.recording { await m.toggleRecord() } }
+        }
+    }
+
+    /// Journal visible dans l'écran Caméra : sert à comprendre ce qui s'est passé écran verrouillé.
+    func note(_ text: String) {
+        let bg = UIApplication.shared.applicationState == .background ? "arrière-plan" : "avant-plan"
+        log.insert("\(Date().formatted(date: .omitted, time: .standard)) [\(bg)] \(text)", at: 0)
+        if log.count > 40 { log.removeLast() }
+    }
+
+    func beginSession() {
+        if continuous { armMic() }
+        else {
+            let ok = keepAlive.start()
+            note("Veille \(ok ? "active" : "ÉCHEC")")
+            status = ok ? "En veille : le son démarre avec la caméra, même écran verrouillé." : "La veille n'a pas pu démarrer."
+        }
+    }
+    func endSession() { disarmMic(); keepAlive.stop() }
+
+    /// Démarre le micro (appelé quand la caméra est lancée avec son bouton, éventuellement écran verrouillé).
+    func startMicNow() {
+        do {
+            let u = try recorder.start()
+            note("Micro démarré : \(u.lastPathComponent)")
+            status = "Caméra lancée avec son bouton : son enregistré."
+        } catch {
+            note("ÉCHEC micro : \(error.localizedDescription)")
+            status = "Caméra lancée, mais iOS a refusé le micro en arrière-plan : essaie le mode continu."
+        }
+    }
+
+    // Micro « armé » : enregistré en continu pendant que l'écran Caméra est ouvert, même écran verrouillé.
+    func armMic() {
+        AVAudioSession.sharedInstance().requestRecordPermission { ok in
+            Task { @MainActor in
+                guard ok, self.entered else { return }
+                do {
+                    try self.recorder.start()
+                    self.armed = true
+                    self.status = "Micro armé : le son est enregistré en continu, même écran verrouillé."
+                } catch { self.armed = false; self.status = "Micro impossible : \(error.localizedDescription)" }
+            }
+        }
+    }
+    func disarmMic() { recorder.stop(); armed = false }
+
+    /// Supprime les enregistrements de plus de 48 h.
+    func purgeOldSounds() {
+        let files = (try? FileManager.default.contentsOfDirectory(at: docs, includingPropertiesForKeys: nil)) ?? []
+        for u in files where u.lastPathComponent.hasPrefix("son_") && u.pathExtension == "m4a" {
+            if let d = fileDate(u.lastPathComponent), Date().timeIntervalSince(d) > 48 * 3600 { try? FileManager.default.removeItem(at: u) }
         }
     }
 
@@ -156,25 +222,28 @@ final class Model: ObservableObject {
             camState = "Surveillance : réponse inattendue « \(t.prefix(60)) »"; return
         }
         let secs = nums[2]
-        camState = "Surveillance : durée \(secs) s · veille \(keepAlive.active ? "active" : "inactive")"
+        camState = "Dernière lecture \(Date().formatted(date: .omitted, time: .standard)) · durée \(secs) s · micro \(recorder.isRecording ? "actif" : "éteint") · veille \(keepAlive.active ? "oui" : "non")"
         if secs > 0 && !recording {
-            guard (try? recorder.start()) != nil else { return }
+            note("Caméra en enregistrement (durée \(secs) s)")
+            if !recorder.isRecording { startMicNow() }
             startedAt = Date().addingTimeInterval(-Double(secs)); recording = true
-            status = "Caméra lancée avec son bouton : le son de l'iPhone enregistre aussi."
         } else if secs == 0 && recording && Date().timeIntervalSince(startedAt) > 5 {
-            recorder.stop(); recording = false
-            status = "Caméra arrêtée : son enregistré. Va dans Album."
+            note("Caméra arrêtée")
+            recording = false
+            if !continuous { recorder.stop() }
+            status = "Caméra arrêtée : va dans Album pour récupérer la vidéo."
+        } else if continuous, !recording, let t = recorder.startedAt, Date().timeIntervalSince(t) > 3 * 3600 {
+            recorder.rotate()   // nouveau fichier son toutes les 3 h (hors enregistrement)
         }
     }
 
-    // Enregistrement
+    // Enregistrement : le micro est déjà armé, on lance (ou arrête) seulement la caméra.
     func toggleRecord() async {
         if recording {
             await run {
-                defer { recorder.stop(); recording = false }
+                defer { recording = false; if !continuous { recorder.stop() } }
                 try await cam.call("/?custom=1&cmd=2001&par=0")
-                try await Task.sleep(nanoseconds: 1_000_000_000)
-                return "Terminé. Va dans Album pour récupérer la vidéo."
+                return continuous ? "Caméra arrêtée. Le micro reste armé. Va dans Album pour récupérer la vidéo." : "Caméra et son arrêtés. Va dans Album pour récupérer la vidéo."
             }
         } else {
             await run {
@@ -182,11 +251,12 @@ final class Model: ObservableObject {
                     AVAudioSession.sharedInstance().requestRecordPermission { c.resume(returning: $0) }
                 }
                 guard ok else { return "Micro refusé : autorise-le dans Réglages." }
+                let wasArmed = recorder.isRecording
                 let url = try recorder.start()
-                try await Task.sleep(nanoseconds: 1_500_000_000)   // le son démarre avant la caméra
-                do { try await cam.call("/?custom=1&cmd=2001&par=1") } catch { recorder.stop(); throw error }
+                if !wasArmed { try await Task.sleep(nanoseconds: 1_500_000_000) }   // le son démarre avant la caméra
+                do { try await cam.call("/?custom=1&cmd=2001&par=1") } catch { if !wasArmed { recorder.stop() }; throw error }
                 startedAt = Date(); recording = true
-                return "En cours : \(url.lastPathComponent). Tape dans tes mains au début."
+                return "Caméra lancée. Son : \(url.lastPathComponent). Tape dans tes mains au début."
             }
         }
     }
@@ -239,8 +309,8 @@ final class Model: ObservableObject {
             guard u.lastPathComponent.hasPrefix("son_"), u.pathExtension == "m4a",
                   let ad = fileDate(u.lastPathComponent) else { return nil }
             return (url: u, expected: vd.timeIntervalSince(ad))
-        }.filter { $0.expected > -10 && $0.expected < 600 }
-        return cands.min { $0.expected < $1.expected }
+        }.filter { $0.expected > -10 && $0.expected < 43200 }
+        return cands.filter { $0.expected >= 0 }.min { $0.expected < $1.expected } ?? cands.min { $0.expected < $1.expected }
     }
 
     /// Télécharge, synchronise, enregistre dans Photos, puis supprime les fichiers temporaires.
@@ -248,13 +318,12 @@ final class Model: ObservableObject {
         status = "Téléchargement de \(c.name)…"
         let video = try await cam.download(c.path)
         var final = video, trusted = true, note = "Vidéo enregistrée dans Photos (aucun son associé, son d'origine gardé)."
-        var sound: URL?
         if let pair = pairedAudio(for: c.name) {
             status = "Synchronisation…"
-            sound = pair.url
+            if recorder.current == pair.url { recorder.rotate() }   // ferme le fichier en cours pour pouvoir le lire
             let out = docs.appendingPathComponent(video.deletingPathExtension().lastPathComponent + "_sync.mp4")
             do {
-                let (off, conf) = try await Sync.merge(video: video, audio: pair.url, output: out, shift: Double(shiftMs) / 1000)
+                let (off, conf) = try await Sync.merge(video: video, audio: pair.url, output: out, expected: pair.expected, shift: Double(shiftMs) / 1000)
                 final = out
                 trusted = conf >= 10 && abs(off - pair.expected) <= 4
                 let nb = String(format: "décalage %+.2f s, attendu %+.1f s, confiance %.0f", off, pair.expected, conf)
@@ -267,7 +336,7 @@ final class Model: ObservableObject {
         }
         try await saveToPhotos(final, date: c.start)
         var trash = [final]
-        if trusted { trash += [video] + (sound.map { [$0] } ?? []) }
+        if trusted { trash.append(video) }   // le son continu est gardé (autres vidéos), purgé après 48 h
         trash.forEach { try? FileManager.default.removeItem(at: $0) }
         return note
     }
@@ -362,6 +431,8 @@ struct ConnectView: View {
                     Text("Correction du son : \(m.shiftMs) ms").font(.footnote)
                 }
                 Text("Positif : le son passe plus tôt. Négatif : plus tard.").font(.caption2).foregroundStyle(.secondary)
+                Toggle("Mode continu (micro toujours armé)", isOn: $m.continuous).font(.footnote)
+                Text("Désactivé : le son démarre avec la caméra, même écran verrouillé, si iOS l'autorise. Activé : le micro enregistre en continu tant que l'écran Caméra est ouvert (plus sûr, mais batterie et vie privée).").font(.caption2).foregroundStyle(.secondary)
             }
             .padding(24)
         }
@@ -381,9 +452,9 @@ struct RecordView: View {
             }
             .padding(.horizontal)
             Spacer()
-            Image(systemName: m.recording ? "waveform.circle.fill" : "mic.circle")
-                .font(.system(size: 96)).foregroundStyle(m.recording ? sjRed : .gray)
-            Text(m.recording ? "Son et caméra en cours" : "Prêt").font(.title3.bold())
+            Image(systemName: m.recording ? "waveform.circle.fill" : (m.armed ? "mic.circle.fill" : "mic.slash.circle"))
+                .font(.system(size: 96)).foregroundStyle(m.recording ? sjRed : (m.armed ? .green : .gray))
+            Text(m.recording ? "Caméra en cours · son enregistré" : (m.armed ? "Micro armé (mode continu)" : "En veille : le son démarre avec la caméra")).font(.title3.bold())
             TimelineView(.periodic(from: .now, by: 0.1)) { ctx in
                 let s = m.recording ? Int(ctx.date.timeIntervalSince(m.startedAt)) : 0
                 VStack(spacing: 12) {
@@ -408,6 +479,14 @@ struct RecordView: View {
             .disabled(m.busy)
             Text(m.status).font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.horizontal)
             Text(m.camState).font(.caption2).foregroundStyle(.secondary).padding(.horizontal)
+            DisclosureGroup("Journal") {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(Array(m.log.enumerated()), id: \.offset) { Text($0.element).font(.caption2.monospaced()) }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }.frame(maxHeight: 150)
+            }
+            .font(.footnote).padding(.horizontal)
             Spacer(minLength: 8)
         }
     }

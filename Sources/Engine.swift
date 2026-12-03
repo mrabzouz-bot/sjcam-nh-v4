@@ -69,21 +69,29 @@ struct Camera {
 // MARK: - Enregistreur audio (micro actif de l'iPhone : filaire, USB-C ou Bluetooth)
 final class Recorder {
     private var rec: AVAudioRecorder?
+    private(set) var current: URL?
+    private(set) var startedAt: Date?
+    var isRecording: Bool { rec?.isRecording == true }
 
+    @discardableResult
     func start() throws -> URL {
+        if let c = current, isRecording { return c }
         let s = AVAudioSession.sharedInstance()
         try s.setCategory(.playAndRecord, mode: .measurement, options: [.allowBluetooth, .mixWithOthers])
         try s.setActive(true)
         let url = docs.appendingPathComponent("son_\(stamp()).m4a")
         let settings: [String: Any] = [AVFormatIDKey: Int(kAudioFormatMPEG4AAC), AVSampleRateKey: 44100,
-                                       AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 128_000]
+                                       AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 64_000]
         rec = try AVAudioRecorder(url: url, settings: settings)
         rec?.isMeteringEnabled = true
         guard rec?.record() == true else { throw NSError(domain: "SJCamSync", code: 1, userInfo: [NSLocalizedDescriptionKey: "Impossible de démarrer le micro"]) }
+        current = url; startedAt = Date()
         return url
     }
 
-    func stop() { rec?.stop(); rec = nil }
+    /// Ferme le fichier en cours (indispensable avant de le lire : un .m4a n'est lisible qu'une fois terminé).
+    func stop() { rec?.stop(); rec = nil; current = nil; startedAt = nil }
+    func rotate() { stop(); _ = try? start() }
 
     /// Niveau sonore 0...1 (pour l'indicateur).
     func level() -> Double {
@@ -98,12 +106,15 @@ enum Sync {
     static let rate = 8000.0
 
     /// Son mono 8 kHz des `seconds` premières secondes d'un fichier audio ou vidéo.
-    static func pcm(_ url: URL, seconds: Double) async throws -> [Float] {
+    static func pcm(_ url: URL, seconds: Double, start: Double = 0) async throws -> [Float] {
         let asset = AVURLAsset(url: url)
         guard let track = try await asset.loadTracks(withMediaType: .audio).first else {
             throw NSError(domain: "SJCamSync", code: 2, userInfo: [NSLocalizedDescriptionKey: "Pas de piste audio dans \(url.lastPathComponent)"])
         }
         let reader = try AVAssetReader(asset: asset)
+        if start > 0 {
+            reader.timeRange = CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 600), duration: CMTime(seconds: seconds, preferredTimescale: 600))
+        }
         let out = AVAssetReaderTrackOutput(track: track, outputSettings: [
             AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: rate, AVNumberOfChannelsKey: 1,
             AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false,
@@ -180,10 +191,15 @@ enum Sync {
     }
 
     /// Crée `output` : image de la caméra + son du téléphone, recalés.
-    static func merge(video: URL, audio: URL, output: URL, shift: Double = 0) async throws -> (Double, Double) {
+    static func merge(video: URL, audio: URL, output: URL, expected: Double, shift: Double = 0) async throws -> (Double, Double) {
         let v = try await pcm(video, seconds: 30)
-        let p = try await pcm(audio, seconds: 45)
-        let (lag, conf) = offset(phone: p, video: v)
+        let ws = max(0, expected - 20)   // le son est continu : on n'analyse que la zone autour du début de la vidéo
+        let p = try await pcm(audio, seconds: 60, start: ws)
+        guard p.count > 16000 else {
+            throw NSError(domain: "SJCamSync", code: 8, userInfo: [NSLocalizedDescriptionKey: "Le son enregistré ne couvre pas cette vidéo (micro non armé à ce moment-là ?)"])
+        }
+        let (rel, conf) = offset(phone: p, video: v)
+        let lag = ws + rel
         let off = lag + shift   // shift : correction manuelle en secondes (positif = son plus tôt)
 
         let va = AVURLAsset(url: video), aa = AVURLAsset(url: audio)
@@ -228,8 +244,9 @@ final class KeepAlive {
     private var observing = false
     var active: Bool { player?.isPlaying == true }
 
-    func start() {
-        guard player == nil else { return }
+    @discardableResult
+    func start() -> Bool {
+        guard player == nil else { return active }
         if !observing {   // relance le silence après un appel, Siri, etc.
             observing = true
             NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] n in
@@ -245,7 +262,7 @@ final class KeepAlive {
         try? s.setActive(true)
         player = try? AVAudioPlayer(data: Self.silence())
         player?.numberOfLoops = -1
-        player?.play()
+        return player?.play() ?? false
     }
 
     func stop() { player?.stop(); player = nil }
