@@ -50,7 +50,15 @@ struct Camera {
 
     func download(_ path: String) async throws -> URL {
         guard let url = URL(string: "http://\(host)\(path)") else { throw URLError(.badURL) }
-        let (tmp, _) = try await URLSession.shared.download(from: url)
+        let (tmp, resp) = try await URLSession.shared.download(from: url)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard code == 200 else {
+            throw NSError(domain: "SJCamSync", code: 6, userInfo: [NSLocalizedDescriptionKey: "La caméra a refusé le téléchargement (code \(code)). Arrête l'aperçu et réessaie."])
+        }
+        let size = (try? FileManager.default.attributesOfItem(atPath: tmp.path))?[.size] as? Int ?? 0
+        guard size > 100_000 else {
+            throw NSError(domain: "SJCamSync", code: 7, userInfo: [NSLocalizedDescriptionKey: "Fichier reçu trop petit (\(size) octets) : la caméra est peut-être occupée."])
+        }
         let dest = docs.appendingPathComponent((path as NSString).lastPathComponent)
         try? FileManager.default.removeItem(at: dest)
         try FileManager.default.moveItem(at: tmp, to: dest)
@@ -64,7 +72,7 @@ final class Recorder {
 
     func start() throws -> URL {
         let s = AVAudioSession.sharedInstance()
-        try s.setCategory(.playAndRecord, mode: .measurement, options: [.allowBluetooth])
+        try s.setCategory(.playAndRecord, mode: .measurement, options: [.allowBluetooth, .mixWithOthers])
         try s.setActive(true)
         let url = docs.appendingPathComponent("son_\(stamp()).m4a")
         let settings: [String: Any] = [AVFormatIDKey: Int(kAudioFormatMPEG4AAC), AVSampleRateKey: 44100,
@@ -202,5 +210,35 @@ enum Sync {
             if ex.status == .completed { return (off, conf) }
         }
         throw NSError(domain: "SJCamSync", code: 4, userInfo: [NSLocalizedDescriptionKey: "L'export a échoué"])
+    }
+}
+
+// MARK: - Maintien en arrière-plan (silence en boucle) pour que la surveillance du bouton et l'écran verrouillé continuent
+final class KeepAlive {
+    private var player: AVAudioPlayer?
+
+    func start() {
+        guard player == nil else { return }
+        let s = AVAudioSession.sharedInstance()
+        try? s.setCategory(.playAndRecord, mode: .measurement, options: [.allowBluetooth, .mixWithOthers])
+        try? s.setActive(true)
+        player = try? AVAudioPlayer(data: Self.silence())
+        player?.numberOfLoops = -1
+        player?.play()
+    }
+
+    func stop() { player?.stop(); player = nil }
+
+    /// Fichier WAV d'une seconde de silence (8 kHz, mono, 16 bits).
+    static func silence() -> Data {
+        let n = 8000
+        var d = Data()
+        func u32(_ v: UInt32) { var x = v.littleEndian; d.append(Data(bytes: &x, count: 4)) }
+        func u16(_ v: UInt16) { var x = v.littleEndian; d.append(Data(bytes: &x, count: 2)) }
+        d.append("RIFF".data(using: .ascii)!); u32(UInt32(36 + n * 2))
+        d.append("WAVEfmt ".data(using: .ascii)!); u32(16); u16(1); u16(1); u32(8000); u32(16000); u16(2); u16(16)
+        d.append("data".data(using: .ascii)!); u32(UInt32(n * 2))
+        d.append(Data(count: n * 2))
+        return d
     }
 }

@@ -59,7 +59,10 @@ final class Model: ObservableObject {
     }
     @Published var connected = false
     @Published var entered = false {
-        didSet { if entered { syncActivity() } else { endActivity() } }
+        didSet {
+            if entered { keepAlive.start(); startWatching(); syncActivity() }
+            else { keepAlive.stop(); stopWatching(); endActivity() }
+        }
     }
     @Published var recording = false {
         didSet { if activity != nil { syncActivity() } }
@@ -75,6 +78,7 @@ final class Model: ObservableObject {
     @Published var epoch = 0
     @Published var inputs: [AVAudioSessionPortDescription] = []
     let recorder = Recorder()
+    let keepAlive = KeepAlive()
     var cam: Camera { Camera(host: host) }
     static let shared = Model()
     private var activity: Activity<RecordAttributes>?
@@ -128,7 +132,7 @@ final class Model: ObservableObject {
     func loadInputs() {
         AVAudioSession.sharedInstance().requestRecordPermission { _ in }
         let s = AVAudioSession.sharedInstance()
-        try? s.setCategory(.playAndRecord, mode: .measurement, options: [.allowBluetooth])
+        try? s.setCategory(.playAndRecord, mode: .measurement, options: [.allowBluetooth, .mixWithOthers])
         try? s.setActive(true)
         inputs = s.availableInputs ?? []
     }
@@ -246,18 +250,25 @@ final class Model: ObservableObject {
 
     /// Télécharge, synchronise, enregistre dans Photos, puis supprime les fichiers temporaires.
     func process(_ c: Clip) async throws -> String {
+        await stopPreview()
         status = "Téléchargement de \(c.name)…"
         let video = try await cam.download(c.path)
         var final = video, trusted = true, note = "Vidéo enregistrée dans Photos (aucun son associé, son d'origine gardé)."
         var sound: URL?
         if let pair = pairedAudio(for: c.name) {
             status = "Synchronisation…"
+            sound = pair.url
             let out = docs.appendingPathComponent(video.deletingPathExtension().lastPathComponent + "_sync.mp4")
-            let (off, conf) = try await Sync.merge(video: video, audio: pair.url, output: out)
-            final = out; sound = pair.url
-            trusted = conf >= 10 && abs(off - pair.expected) <= 4
-            note = trusted ? "Vidéo synchronisée enregistrée dans Photos."
-                           : "Vidéo enregistrée dans Photos, mais synchro douteuse : vérifie à l'écoute (originaux gardés)."
+            do {
+                let (off, conf) = try await Sync.merge(video: video, audio: pair.url, output: out)
+                final = out
+                trusted = conf >= 10 && abs(off - pair.expected) <= 4
+                note = trusted ? "Vidéo synchronisée enregistrée dans Photos."
+                               : "Vidéo enregistrée dans Photos, mais synchro douteuse : vérifie à l'écoute (originaux gardés)."
+            } catch {
+                trusted = false
+                note = "Synchro impossible (\(error.localizedDescription)) : vidéo enregistrée avec le son de la caméra, son iPhone gardé."
+            }
         }
         try await saveToPhotos(final, date: c.start)
         var trash = [final]
@@ -355,8 +366,9 @@ struct LiveView: UIViewRepresentable {
         c.player.drawable = v
         let media = VLCMedia(url: url)
         media.addOption(":rtsp-tcp")          // le flux de la C300 marche en TCP
-        media.addOption(":network-caching=150")      // faible latence
-        media.addOption(":live-caching=150")
+        media.addOption(":network-caching=60")       // faible latence
+        media.addOption(":live-caching=60")
+        media.addOption(":avcodec-fast")
         media.addOption(":clock-jitter=0")
         media.addOption(":clock-synchro=0")
         media.addOption(":rtsp-frame-buffer-size=1000000")   // grandes images 2.5K
@@ -365,7 +377,7 @@ struct LiveView: UIViewRepresentable {
         c.player.play()
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {   // VLC peut changer la session audio : on remet la nôtre
             let s = AVAudioSession.sharedInstance()
-            try? s.setCategory(.playAndRecord, mode: .measurement, options: [.allowBluetooth])
+            try? s.setCategory(.playAndRecord, mode: .measurement, options: [.allowBluetooth, .mixWithOthers])
             try? s.setActive(true)
         }
         return v
@@ -459,8 +471,7 @@ struct RecordView: View {
             Text(m.status).font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.horizontal)
             Spacer(minLength: 8)
         }
-        .onAppear { m.startWatching() }
-        .onDisappear { m.stopWatching(); Task { await m.stopPreview() } }
+        .onDisappear { Task { await m.stopPreview() } }
     }
 }
 
