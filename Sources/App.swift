@@ -74,9 +74,7 @@ final class Model: ObservableObject {
     @Published var camState = ""
     @Published var armed = false
     @Published var log: [String] = []
-    @Published var continuous = UserDefaults.standard.bool(forKey: "continuous") {
-        didSet { UserDefaults.standard.set(continuous, forKey: "continuous") }
-    }
+    let continuous = false   // l'ancien mode « enregistrement continu » est retiré
     @Published var shiftMs = UserDefaults.standard.integer(forKey: "shiftMs") {
         didSet { UserDefaults.standard.set(shiftMs, forKey: "shiftMs") }
     }
@@ -95,8 +93,8 @@ final class Model: ObservableObject {
             let raw = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
             guard raw == AVAudioSession.InterruptionType.ended.rawValue else { return }
             Task { @MainActor in
-                guard let m = self, m.entered, !m.recorder.isRecording else { return }
-                if m.continuous { m.armMic() } else { m.keepAlive.start() }   // relance après un appel, Siri, etc.
+                guard let m = self, m.entered else { return }
+                m.beginSession()   // relance la veille après un appel, Siri, etc.
             }
         }
         NotificationCenter.default.addObserver(forName: .startRecord, object: nil, queue: .main) { [weak self] _ in
@@ -115,14 +113,22 @@ final class Model: ObservableObject {
     }
 
     func beginSession() {
-        if continuous { armMic() }
-        else {
-            let ok = keepAlive.start()
-            note("Veille \(ok ? "active" : "ÉCHEC")")
-            status = ok ? "En veille : le son démarre avec la caméra, même écran verrouillé." : "La veille n'a pas pu démarrer."
+        AVAudioSession.sharedInstance().requestRecordPermission { ok in
+            Task { @MainActor in
+                guard ok, self.entered else { if !ok { self.note("Micro refusé") }; return }
+                do {
+                    try self.recorder.standby()
+                    self.keepAlive.start()
+                    self.note("Veille micro active (rien n'est enregistré)")
+                    self.status = "En veille : le micro écoute mais n'enregistre rien. Le son démarre avec la caméra, même écran verrouillé."
+                } catch {
+                    self.note("ÉCHEC veille : \(error.localizedDescription)")
+                    self.status = "Veille impossible : \(error.localizedDescription)"
+                }
+            }
         }
     }
-    func endSession() { disarmMic(); keepAlive.stop() }
+    func endSession() { recorder.shutdown(); keepAlive.stop(); armed = false }
 
     /// Démarre le micro (appelé quand la caméra est lancée avec son bouton, éventuellement écran verrouillé).
     func startMicNow() {
@@ -222,7 +228,7 @@ final class Model: ObservableObject {
             camState = "Surveillance : réponse inattendue « \(t.prefix(60)) »"; return
         }
         let secs = nums[2]
-        camState = "Dernière lecture \(Date().formatted(date: .omitted, time: .standard)) · durée \(secs) s · micro \(recorder.isRecording ? "actif" : "éteint") · veille \(keepAlive.active ? "oui" : "non")"
+        camState = "Dernière lecture \(Date().formatted(date: .omitted, time: .standard)) · durée \(secs) s · écoute \(recorder.isRunning ? "oui" : "non") · enregistre \(recorder.isRecording ? "oui" : "non")"
         if secs > 0 && !recording {
             note("Caméra en enregistrement (durée \(secs) s)")
             if !recorder.isRecording { startMicNow() }
@@ -230,7 +236,8 @@ final class Model: ObservableObject {
         } else if secs == 0 && recording && Date().timeIntervalSince(startedAt) > 5 {
             note("Caméra arrêtée")
             recording = false
-            if !continuous { recorder.stop() }
+            if let err = recorder.lastError { note("Erreur d'écriture du son : \(err)") }
+            recorder.stop()
             status = "Caméra arrêtée : va dans Album pour récupérer la vidéo."
         } else if continuous, !recording, let t = recorder.startedAt, Date().timeIntervalSince(t) > 3 * 3600 {
             recorder.rotate()   // nouveau fichier son toutes les 3 h (hors enregistrement)
@@ -431,8 +438,6 @@ struct ConnectView: View {
                     Text("Correction du son : \(m.shiftMs) ms").font(.footnote)
                 }
                 Text("Positif : le son passe plus tôt. Négatif : plus tard.").font(.caption2).foregroundStyle(.secondary)
-                Toggle("Mode continu (micro toujours armé)", isOn: $m.continuous).font(.footnote)
-                Text("Désactivé : le son démarre avec la caméra, même écran verrouillé, si iOS l'autorise. Activé : le micro enregistre en continu tant que l'écran Caméra est ouvert (plus sûr, mais batterie et vie privée).").font(.caption2).foregroundStyle(.secondary)
             }
             .padding(24)
         }
@@ -455,18 +460,9 @@ struct RecordView: View {
             Image(systemName: m.recording ? "waveform.circle.fill" : (m.armed ? "mic.circle.fill" : "mic.slash.circle"))
                 .font(.system(size: 96)).foregroundStyle(m.recording ? sjRed : (m.armed ? .green : .gray))
             Text(m.recording ? "Caméra en cours · son enregistré" : (m.armed ? "Micro armé (mode continu)" : "En veille : le son démarre avec la caméra")).font(.title3.bold())
-            TimelineView(.periodic(from: .now, by: 0.1)) { ctx in
-                let s = m.recording ? Int(ctx.date.timeIntervalSince(m.startedAt)) : 0
-                VStack(spacing: 12) {
-                    Text(String(format: "%02d:%02d", s / 60, s % 60)).font(.system(size: 40, weight: .medium).monospacedDigit())
-                    GeometryReader { g in
-                        ZStack(alignment: .leading) {
-                            Capsule().fill(Color(white: 0.9))
-                            Capsule().fill(sjBlue).frame(width: g.size.width * m.recorder.level())
-                        }
-                    }
-                    .frame(height: 10).padding(.horizontal, 40)
-                }
+            TimelineView(.periodic(from: .now, by: 0.5)) { ctx in
+                let t = m.recording ? Int(ctx.date.timeIntervalSince(m.startedAt)) : 0
+                Text(String(format: "%02d:%02d", t / 60, t % 60)).font(.system(size: 40, weight: .medium).monospacedDigit())
             }
             Spacer()
             Button { Task { await m.toggleRecord() } } label: {

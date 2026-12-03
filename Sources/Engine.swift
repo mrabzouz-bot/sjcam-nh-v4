@@ -7,11 +7,11 @@ import AVFoundation
 
 let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
 
-func stamp() -> String {
+func stamp(_ date: Date = Date()) -> String {
     let f = DateFormatter()
     f.locale = Locale(identifier: "en_US_POSIX")
     f.dateFormat = "yyyy-MM-dd_HH-mm-ss"
-    return f.string(from: Date())
+    return f.string(from: date)
 }
 
 // MARK: - Caméra (API HTTP des SJCAM Novatek, non vérifiée sur la C300)
@@ -67,38 +67,113 @@ struct Camera {
 }
 
 // MARK: - Enregistreur audio (micro actif de l'iPhone : filaire, USB-C ou Bluetooth)
+/// Micro en « veille » : le moteur audio écoute (nécessaire pour démarrer en arrière-plan) mais n'enregistre rien.
+/// Les 3 dernières secondes restent en mémoire vive, et ne sont écrites dans un fichier que quand `start()` est appelé.
 final class Recorder {
-    private var rec: AVAudioRecorder?
+    private let engine = AVAudioEngine()
+    private let q = DispatchQueue(label: "sjcam.mic")
+    private var ring: [AVAudioPCMBuffer] = []
+    private var ringFrames = 0
+    private var file: AVAudioFile?
+    private var running = false
+    private var keepEngine = false
+    private let preRoll = 3.0
     private(set) var current: URL?
     private(set) var startedAt: Date?
-    var isRecording: Bool { rec?.isRecording == true }
+    private(set) var lastError: String?
 
-    @discardableResult
-    func start() throws -> URL {
-        if let c = current, isRecording { return c }
+    var isRecording: Bool { current != nil }   // un fichier est en cours d'écriture
+    var isRunning: Bool { running }            // le micro écoute
+
+    init() {
+        NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
+            guard let self, self.running else { return }   // changement de micro : on relance l'écoute
+            self.engine.inputNode.removeTap(onBus: 0)
+            try? self.launch()
+        }
+    }
+
+    private func launch() throws {
         let s = AVAudioSession.sharedInstance()
         try s.setCategory(.playAndRecord, mode: .measurement, options: [.allowBluetooth, .mixWithOthers])
         try s.setActive(true)
-        let url = docs.appendingPathComponent("son_\(stamp()).m4a")
-        let settings: [String: Any] = [AVFormatIDKey: Int(kAudioFormatMPEG4AAC), AVSampleRateKey: 44100,
-                                       AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 64_000]
-        rec = try AVAudioRecorder(url: url, settings: settings)
-        rec?.isMeteringEnabled = true
-        guard rec?.record() == true else { throw NSError(domain: "SJCamSync", code: 1, userInfo: [NSLocalizedDescriptionKey: "Impossible de démarrer le micro"]) }
-        current = url; startedAt = Date()
+        let input = engine.inputNode
+        let fmt = input.outputFormat(forBus: 0)
+        guard fmt.sampleRate > 0, fmt.channelCount > 0 else {
+            throw NSError(domain: "SJCamSync", code: 9, userInfo: [NSLocalizedDescriptionKey: "Aucune entrée micro disponible"])
+        }
+        input.installTap(onBus: 0, bufferSize: 4096, format: fmt) { [weak self] buf, _ in self?.handle(buf) }
+        engine.prepare()
+        try engine.start()
+        running = true
+    }
+
+    /// À appeler au premier plan : démarre l'écoute sans rien enregistrer.
+    func standby() throws {
+        keepEngine = true
+        if !running { try launch() }
+    }
+
+    func shutdown() {
+        keepEngine = false
+        endFile()
+        if running { engine.inputNode.removeTap(onBus: 0); engine.stop(); running = false }
+        q.sync { ring.removeAll(); ringFrames = 0 }
+    }
+
+    private func handle(_ buf: AVAudioPCMBuffer) {
+        guard let c = Recorder.copy(buf) else { return }
+        q.async { [self] in
+            if let f = file {
+                do { try f.write(from: c) } catch { lastError = error.localizedDescription }
+            } else {
+                ring.append(c); ringFrames += Int(c.frameLength)
+                while ringFrames > Int(preRoll * c.format.sampleRate), ring.count > 1 {
+                    ringFrames -= Int(ring.removeFirst().frameLength)
+                }
+            }
+        }
+    }
+
+    private static func copy(_ b: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        guard let n = AVAudioPCMBuffer(pcmFormat: b.format, frameCapacity: b.frameLength) else { return nil }
+        n.frameLength = b.frameLength
+        if let s = b.floatChannelData, let d = n.floatChannelData {
+            for i in 0..<Int(b.format.channelCount) { d[i].update(from: s[i], count: Int(b.frameLength)) }
+        }
+        return n
+    }
+
+    /// Commence à écrire un fichier son (avec les 3 s gardées en mémoire). Possible en arrière-plan si la veille tourne.
+    @discardableResult
+    func start() throws -> URL {
+        if let c = current { return c }
+        if !running { try launch() }   // échoue en arrière-plan si la veille n'était pas active
+        let fmt = engine.inputNode.outputFormat(forBus: 0)
+        let ch = Int(fmt.channelCount)
+        let settings: [String: Any] = [AVFormatIDKey: Int(kAudioFormatMPEG4AAC), AVSampleRateKey: fmt.sampleRate,
+                                       AVNumberOfChannelsKey: ch, AVEncoderBitRateKey: ch > 1 ? 96_000 : 64_000]
+        let pre = q.sync { Double(ringFrames) / fmt.sampleRate }
+        let begin = Date().addingTimeInterval(-pre)
+        let url = docs.appendingPathComponent("son_\(stamp(begin)).m4a")
+        let f = try AVAudioFile(forWriting: url, settings: settings)
+        q.sync {
+            lastError = nil
+            for b in ring { do { try f.write(from: b) } catch { lastError = error.localizedDescription } }
+            ring.removeAll(); ringFrames = 0
+            file = f
+        }
+        current = url; startedAt = begin
         return url
     }
 
-    /// Ferme le fichier en cours (indispensable avant de le lire : un .m4a n'est lisible qu'une fois terminé).
-    func stop() { rec?.stop(); rec = nil; current = nil; startedAt = nil }
-    func rotate() { stop(); _ = try? start() }
-
-    /// Niveau sonore 0...1 (pour l'indicateur).
-    func level() -> Double {
-        guard let r = rec, r.isRecording else { return 0 }
-        r.updateMeters()
-        return max(0, min(1, Double((r.averagePower(forChannel: 0) + 60) / 60)))
+    /// Ferme le fichier (indispensable avant de le lire). L'écoute continue si la veille est active.
+    func endFile() {
+        q.sync { file = nil }
+        current = nil; startedAt = nil
     }
+    func stop() { endFile(); if !keepEngine { shutdown() } }
+    func rotate() { endFile(); _ = try? start() }
 }
 
 // MARK: - Synchronisation
