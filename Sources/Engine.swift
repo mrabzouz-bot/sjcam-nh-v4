@@ -78,11 +78,19 @@ final class Recorder {
         let settings: [String: Any] = [AVFormatIDKey: Int(kAudioFormatMPEG4AAC), AVSampleRateKey: 44100,
                                        AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 128_000]
         rec = try AVAudioRecorder(url: url, settings: settings)
+        rec?.isMeteringEnabled = true
         guard rec?.record() == true else { throw NSError(domain: "SJCamSync", code: 1, userInfo: [NSLocalizedDescriptionKey: "Impossible de démarrer le micro"]) }
         return url
     }
 
     func stop() { rec?.stop(); rec = nil }
+
+    /// Niveau sonore 0...1 (pour l'indicateur).
+    func level() -> Double {
+        guard let r = rec, r.isRecording else { return 0 }
+        r.updateMeters()
+        return max(0, min(1, Double((r.averagePower(forChannel: 0) + 60) / 60)))
+    }
 }
 
 // MARK: - Synchronisation
@@ -172,10 +180,11 @@ enum Sync {
     }
 
     /// Crée `output` : image de la caméra + son du téléphone, recalés.
-    static func merge(video: URL, audio: URL, output: URL) async throws -> (Double, Double) {
+    static func merge(video: URL, audio: URL, output: URL, shift: Double = 0) async throws -> (Double, Double) {
         let v = try await pcm(video, seconds: 30)
         let p = try await pcm(audio, seconds: 45)
-        let (off, conf) = offset(phone: p, video: v)
+        let (lag, conf) = offset(phone: p, video: v)
+        let off = lag + shift   // shift : correction manuelle en secondes (positif = son plus tôt)
 
         let va = AVURLAsset(url: video), aa = AVURLAsset(url: audio)
         guard let vTrack = try await va.loadTracks(withMediaType: .video).first,
@@ -207,7 +216,7 @@ enum Sync {
             await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
                 ex.exportAsynchronously { c.resume() }
             }
-            if ex.status == .completed { return (off, conf) }
+            if ex.status == .completed { return (lag, conf) }
         }
         throw NSError(domain: "SJCamSync", code: 4, userInfo: [NSLocalizedDescriptionKey: "L'export a échoué"])
     }
@@ -216,9 +225,21 @@ enum Sync {
 // MARK: - Maintien en arrière-plan (silence en boucle) pour que la surveillance du bouton et l'écran verrouillé continuent
 final class KeepAlive {
     private var player: AVAudioPlayer?
+    private var observing = false
+    var active: Bool { player?.isPlaying == true }
 
     func start() {
         guard player == nil else { return }
+        if !observing {   // relance le silence après un appel, Siri, etc.
+            observing = true
+            NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] n in
+                let raw = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+                if raw == AVAudioSession.InterruptionType.ended.rawValue {
+                    try? AVAudioSession.sharedInstance().setActive(true)
+                    self?.player?.play()
+                }
+            }
+        }
         let s = AVAudioSession.sharedInstance()
         try? s.setCategory(.playAndRecord, mode: .measurement, options: [.allowBluetooth, .mixWithOthers])
         try? s.setActive(true)

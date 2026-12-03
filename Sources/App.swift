@@ -2,7 +2,6 @@
 import SwiftUI
 import AVFoundation
 import Photos
-import MobileVLCKit
 import ActivityKit
 import AVKit
 
@@ -72,10 +71,12 @@ final class Model: ObservableObject {
     @Published var clips: [Clip] = []
     @Published var selected = Set<String>()
     @Published var busy = false
+    @Published var camState = ""
+    @Published var shiftMs = UserDefaults.standard.integer(forKey: "shiftMs") {
+        didSet { UserDefaults.standard.set(shiftMs, forKey: "shiftMs") }
+    }
     @Published var playing: Clip?
     @Published var confirmDelete = false
-    @Published var previewOn = false
-    @Published var epoch = 0
     @Published var inputs: [AVAudioSessionPortDescription] = []
     let recorder = Recorder()
     let keepAlive = KeepAlive()
@@ -117,17 +118,6 @@ final class Model: ObservableObject {
         do { try await cam.call("/?custom=1&cmd=3014"); connected = true } catch { connected = false }
     }
 
-    // Aperçu en direct : cmd=2015 démarre le flux, lu ensuite en RTSP (TCP).
-    func startPreview() async {
-        previewOn = false
-        _ = try? await cam.call("/?custom=1&cmd=2015&par=1")
-        previewOn = true
-    }
-    func stopPreview() async {
-        previewOn = false
-        _ = try? await cam.call("/?custom=1&cmd=2015&par=0")
-    }
-
     // Micro
     func loadInputs() {
         AVAudioSession.sharedInstance().requestRecordPermission { _ in }
@@ -155,13 +145,18 @@ final class Model: ObservableObject {
     }
     func stopWatching() { watching?.cancel() }
     func poll() async {
-        guard entered, !busy,
-              let d = try? await cam.call("/?custom=1&cmd=2016"), let t = String(data: d, encoding: .utf8) else { return }
+        guard entered, !busy else { return }
+        guard let d = try? await cam.call("/?custom=1&cmd=2016"), let t = String(data: d, encoding: .utf8) else {
+            camState = "Surveillance : caméra injoignable"; return
+        }
         // Réponse : « 2016 <statut> <secondes> » (balises XML ignorées)
         let nums = t.replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
             .split(whereSeparator: { $0.isWhitespace }).compactMap { Int($0) }
-        guard nums.count >= 3, nums[0] == 2016, nums[1] == 0 else { return }
+        guard nums.count >= 3, nums[0] == 2016, nums[1] == 0 else {
+            camState = "Surveillance : réponse inattendue « \(t.prefix(60)) »"; return
+        }
         let secs = nums[2]
+        camState = "Surveillance : durée \(secs) s · veille \(keepAlive.active ? "active" : "inactive")"
         if secs > 0 && !recording {
             guard (try? recorder.start()) != nil else { return }
             startedAt = Date().addingTimeInterval(-Double(secs)); recording = true
@@ -250,7 +245,6 @@ final class Model: ObservableObject {
 
     /// Télécharge, synchronise, enregistre dans Photos, puis supprime les fichiers temporaires.
     func process(_ c: Clip) async throws -> String {
-        await stopPreview()
         status = "Téléchargement de \(c.name)…"
         let video = try await cam.download(c.path)
         var final = video, trusted = true, note = "Vidéo enregistrée dans Photos (aucun son associé, son d'origine gardé)."
@@ -260,11 +254,12 @@ final class Model: ObservableObject {
             sound = pair.url
             let out = docs.appendingPathComponent(video.deletingPathExtension().lastPathComponent + "_sync.mp4")
             do {
-                let (off, conf) = try await Sync.merge(video: video, audio: pair.url, output: out)
+                let (off, conf) = try await Sync.merge(video: video, audio: pair.url, output: out, shift: Double(shiftMs) / 1000)
                 final = out
                 trusted = conf >= 10 && abs(off - pair.expected) <= 4
-                note = trusted ? "Vidéo synchronisée enregistrée dans Photos."
-                               : "Vidéo enregistrée dans Photos, mais synchro douteuse : vérifie à l'écoute (originaux gardés)."
+                let nb = String(format: "décalage %+.2f s, attendu %+.1f s, confiance %.0f", off, pair.expected, conf)
+                note = trusted ? "Vidéo synchronisée enregistrée dans Photos (\(nb))."
+                               : "Vidéo enregistrée dans Photos, mais synchro douteuse (\(nb)) : vérifie à l'écoute, originaux gardés."
             } catch {
                 trusted = false
                 note = "Synchro impossible (\(error.localizedDescription)) : vidéo enregistrée avec le son de la caméra, son iPhone gardé."
@@ -333,59 +328,6 @@ struct CameraArt: View {
 }
 
 
-// MARK: - Lecteur du flux RTSP (VLC)
-struct LiveView: UIViewRepresentable {
-    let url: URL
-    @Binding var state: String
-
-    final class Coordinator: NSObject, VLCMediaPlayerDelegate {
-        let player = VLCMediaPlayer()
-        var onState: ((String) -> Void)?
-        func mediaPlayerStateChanged(_ aNotification: Notification!) {
-            let text: String
-            switch player.state {
-            case .opening: text = "Connexion au flux…"
-            case .buffering: text = player.isPlaying ? "" : "Mise en mémoire…"
-            case .playing: text = ""
-            case .error: text = "Erreur de lecture du flux"
-            case .ended: text = "Flux terminé"
-            case .stopped: text = "Flux arrêté"
-            default: text = "…"
-            }
-            DispatchQueue.main.async { self.onState?(text) }
-        }
-    }
-
-    func makeCoordinator() -> Coordinator { Coordinator() }
-    func makeUIView(context: Context) -> UIView {
-        let v = UIView()
-        v.backgroundColor = .black
-        let c = context.coordinator
-        c.onState = { text in state = text }
-        c.player.delegate = c
-        c.player.drawable = v
-        let media = VLCMedia(url: url)
-        media.addOption(":rtsp-tcp")          // le flux de la C300 marche en TCP
-        media.addOption(":network-caching=60")       // faible latence
-        media.addOption(":live-caching=60")
-        media.addOption(":avcodec-fast")
-        media.addOption(":clock-jitter=0")
-        media.addOption(":clock-synchro=0")
-        media.addOption(":rtsp-frame-buffer-size=1000000")   // grandes images 2.5K
-        media.addOption(":no-audio")          // pas de son : évite le larsen avec le micro
-        c.player.media = media
-        c.player.play()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {   // VLC peut changer la session audio : on remet la nôtre
-            let s = AVAudioSession.sharedInstance()
-            try? s.setCategory(.playAndRecord, mode: .measurement, options: [.allowBluetooth, .mixWithOthers])
-            try? s.setActive(true)
-        }
-        return v
-    }
-    func updateUIView(_ ui: UIView, context: Context) {}
-    static func dismantleUIView(_ ui: UIView, coordinator: Coordinator) { coordinator.player.stop() }
-}
-
 // MARK: - Onglet Caméra
 struct CameraTab: View {
     @EnvironmentObject var m: Model
@@ -416,6 +358,10 @@ struct ConnectView: View {
                         .keyboardType(.numbersAndPunctuation).autocorrectionDisabled()
                     Button("Réessayer") { Task { await m.connect() } }.buttonStyle(.borderedProminent).tint(sjBlue)
                 }
+                Stepper(value: $m.shiftMs, in: -3000...3000, step: 50) {
+                    Text("Correction du son : \(m.shiftMs) ms").font(.footnote)
+                }
+                Text("Positif : le son passe plus tôt. Négatif : plus tard.").font(.caption2).foregroundStyle(.secondary)
             }
             .padding(24)
         }
@@ -424,9 +370,8 @@ struct ConnectView: View {
 
 struct RecordView: View {
     @EnvironmentObject var m: Model
-    @State private var liveState = ""
     var body: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: 18) {
             HStack {
                 Button { m.entered = false } label: { Image(systemName: "arrow.left").font(.title2) }.disabled(m.recording)
                 Spacer()
@@ -435,29 +380,22 @@ struct RecordView: View {
                 } label: { Label(m.currentInput, systemImage: "mic.fill") }
             }
             .padding(.horizontal)
-            ZStack {
-                Rectangle().fill(Color(white: 0.12))
-                if m.previewOn, let u = URL(string: "rtsp://\(m.host)/xxx.mov") {
-                    LiveView(url: u, state: $liveState).id(m.epoch)
-                } else {
-                    Text("Aperçu en cours de démarrage…").font(.footnote).foregroundStyle(.gray)
-                }
-            }
-            .aspectRatio(4 / 3, contentMode: .fit)
-            .overlay(alignment: .bottom) {
-                if !liveState.isEmpty && m.previewOn {
-                    Text(liveState).font(.caption).padding(6).background(.black.opacity(0.6))
-                        .foregroundStyle(.white).clipShape(Capsule()).padding(8)
-                }
-            }
-            .task { await m.startPreview() }
-            .onChange(of: m.recording) { _ in
-                // le flux se coupe un instant au démarrage/arrêt de l'enregistrement : on le relance
-                Task { try? await Task.sleep(nanoseconds: 2_500_000_000); m.epoch += 1 }
-            }
-            TimelineView(.periodic(from: .now, by: 1)) { ctx in
+            Spacer()
+            Image(systemName: m.recording ? "waveform.circle.fill" : "mic.circle")
+                .font(.system(size: 96)).foregroundStyle(m.recording ? sjRed : .gray)
+            Text(m.recording ? "Son et caméra en cours" : "Prêt").font(.title3.bold())
+            TimelineView(.periodic(from: .now, by: 0.1)) { ctx in
                 let s = m.recording ? Int(ctx.date.timeIntervalSince(m.startedAt)) : 0
-                Text(String(format: "%02d:%02d", s / 60, s % 60)).font(.system(size: 34, weight: .medium).monospacedDigit())
+                VStack(spacing: 12) {
+                    Text(String(format: "%02d:%02d", s / 60, s % 60)).font(.system(size: 40, weight: .medium).monospacedDigit())
+                    GeometryReader { g in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Color(white: 0.9))
+                            Capsule().fill(sjBlue).frame(width: g.size.width * m.recorder.level())
+                        }
+                    }
+                    .frame(height: 10).padding(.horizontal, 40)
+                }
             }
             Spacer()
             Button { Task { await m.toggleRecord() } } label: {
@@ -469,9 +407,9 @@ struct RecordView: View {
             }
             .disabled(m.busy)
             Text(m.status).font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.horizontal)
+            Text(m.camState).font(.caption2).foregroundStyle(.secondary).padding(.horizontal)
             Spacer(minLength: 8)
         }
-        .onDisappear { Task { await m.stopPreview() } }
     }
 }
 
