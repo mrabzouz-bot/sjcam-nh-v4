@@ -6,11 +6,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: brew install xcodegen && xcodegen
-      - run: pod install
       - run: >
-          xcodebuild -workspace SJCAMbyNH.xcworkspace -scheme SJCAMbyNH -configuration Release
+          xcodebuild -project SJCAMbyNH.xcodeproj -scheme SJCAMbyNH -configuration Release
           -sdk iphoneos -derivedDataPath build
-          CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+          CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""  build
       - run: |
           mkdir Payload && cp -r build/Build/Products/Release-iphoneos/SJCAMbyNH.app Payload/
           zip -r SJCAMbyNH.ipa Payload
